@@ -1,3 +1,67 @@
+name: Azahar MultiSplit 1.1 BCCI experimental
+on:
+  push:
+    paths:
+      - '.github/workflows/azahar-multisplit-bcci-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      MULTISPLIT_REV: 2cb2b4f728c36ca7e8adc5eecc3604abea2c0c8f
+      AZAHAR_REV: b354888d38e94d3d0df487ffa8be5759b1741ff4
+    steps:
+      - name: Fetch pinned original MultiSplit and Azahar 2127.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init wrapper
+          git -C wrapper remote add origin https://github.com/lagunaturbia/azahar-multisplit.git
+          git -C wrapper fetch --depth 1 origin $env:MULTISPLIT_REV
+          git -C wrapper checkout --detach FETCH_HEAD
+          if ((git -C wrapper rev-parse HEAD).Trim() -ne $env:MULTISPLIT_REV) { throw 'Unexpected MultiSplit revision' }
+          git clone --depth 1 --branch 2127.1 --recurse-submodules --shallow-submodules --jobs 4 https://github.com/azahar-emu/azahar.git engine
+          if ((git -C engine rev-parse HEAD).Trim() -ne $env:AZAHAR_REV) { throw 'Unexpected Azahar revision' }
+      - name: Install pinned LLVM-MinGW compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158') { throw 'LLVM-MinGW checksum mismatch' }
+          Expand-Archive $archive (Join-Path $env:RUNNER_TEMP 'toolchain')
+          $bin = Join-Path (Join-Path $env:RUNNER_TEMP 'toolchain/llvm-mingw-20261202-ucrt-x86_64') 'bin'
+          if (!(Test-Path (Join-Path $bin 'x86_64-w64-mingw32-clang++.exe'))) { throw 'Toolchain unavailable' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Port every original MultiSplit patch hunk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          from pathlib import Path
+          import hashlib
+          import re
+
+          engine, wrapper = Path('engine'), Path('wrapper')
+          patch_path = wrapper / 'azahar-2126.2-multisplit.patch'
+          raw = patch_path.read_bytes()
+          def blob_hash(data):
+              return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+          assert blob_hash(raw) == '535ce75407631ca16a9ef2a5f5b676b3e9d5ed73', 'Original patch changed'
+          patch = raw.decode('utf-8').replace('\r\n', '\n')
+          def unique_replace(text, old, new, label):
+              if not old or text.count(old) != 1:
+                  raise RuntimeError(f'{label}: expected exactly one matching block, got {text.count(old)}')
+              return text.replace(old, new, 1)
+
           total = 0
           adapted = 0
           for part in re.split(r'^diff --git ', patch, flags=re.M)[1:]:
@@ -126,3 +190,6 @@
       - name: Upload experimental DLL and source patches
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
+          name: Azahar-Multisplit-2127.1-BCCI-experimental-Windows-x64
+          path: output/
+          if-no-files-found: error
