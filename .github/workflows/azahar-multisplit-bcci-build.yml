@@ -136,7 +136,7 @@ jobs:
           $cc = (Get-Command x86_64-w64-mingw32-clang).Source.Replace('\','/')
           $cxx = (Get-Command x86_64-w64-mingw32-clang++).Source.Replace('\','/')
           $rc = (Get-Command x86_64-w64-mingw32-windres).Source.Replace('\','/')
-          cmake -S engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_CXX_COMPILER=$cxx" "-DCMAKE_RC_COMPILER=$rc" -DENABLE_LIBRETRO=ON -DENABLE_VULKAN=ON -DENABLE_OPENGL=ON -DENABLE_QT=OFF -DENABLE_SDL2=OFF -DENABLE_LTO=OFF -DENABLE_TESTS=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF -DLIBTYPE=static -DCMAKE_SHARED_LINKER_FLAGS=-static
+          cmake -S engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_CXX_COMPILER=$cxx" "-DCMAKE_RC_COMPILER=$rc" -DENABLE_LIBRETRO=ON -DENABLE_VULKAN=ON -DENABLE_OPENGL=ON -DENABLE_QT=OFF -DENABLE_SDL2=OFF -DENABLE_LTO=OFF -DENABLE_TESTS=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF -DLIBTYPE=static -DHAVE_ENDIAN_H=OFF -DCMAKE_SHARED_LINKER_FLAGS=-static
           cmake --build build/engine --target citra_libretro --parallel 2
       - name: Embed patched engine in unchanged MultiSplit wrapper
         shell: pwsh
