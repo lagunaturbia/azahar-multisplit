@@ -1,0 +1,183 @@
+name: Azahar MultiSplit 1.1 BCCI experimental
+on:
+  push:
+    paths:
+      - '.github/workflows/azahar-multisplit-bcci-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      MULTISPLIT_REV: 2cb2b4f728c36ca7e8adc5eecc3604abea2c0c8f
+      AZAHAR_REV: b354888d38e94d3d0df487ffa8be5759b1741ff4
+    steps:
+      - name: Fetch pinned original MultiSplit and Azahar 2127.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git init wrapper
+          git -C wrapper remote add origin https://github.com/lagunaturbia/azahar-multisplit.git
+          git -C wrapper fetch --depth 1 origin $env:MULTISPLIT_REV
+          git -C wrapper checkout --detach FETCH_HEAD
+          if ((git -C wrapper rev-parse HEAD).Trim() -ne $env:MULTISPLIT_REV) { throw 'Unexpected MultiSplit revision' }
+          git clone --depth 1 --branch 2127.1 --recurse-submodules --shallow-submodules --jobs 4 https://github.com/azahar-emu/azahar.git engine
+          if ((git -C engine rev-parse HEAD).Trim() -ne $env:AZAHAR_REV) { throw 'Unexpected Azahar revision' }
+      - name: Install pinned LLVM-MinGW compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'llvm-mingw.zip'
+          $url = 'https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-x86_64.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne '89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158') { throw 'LLVM-MinGW checksum mismatch' }
+          Expand-Archive $archive (Join-Path $env:RUNNER_TEMP 'toolchain')
+          $bin = Join-Path (Join-Path $env:RUNNER_TEMP 'toolchain/llvm-mingw-20261202-ucrt-x86_64') 'bin'
+          if (!(Test-Path (Join-Path $bin 'x86_64-w64-mingw32-clang++.exe'))) { throw 'Toolchain unavailable' }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Port every original MultiSplit patch hunk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          from pathlib import Path
+          import hashlib
+          import re
+
+          engine, wrapper = Path('engine'), Path('wrapper')
+          patch_path = wrapper / 'azahar-2126.2-multisplit.patch'
+          raw = patch_path.read_bytes()
+          def blob_hash(data):
+              return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+          assert blob_hash(raw) == '535ce75407631ca16a9ef2a5f5b676b3e9d5ed73', 'Original patch changed'
+          patch = raw.decode('utf-8').replace('\r\n', '\n')
+          def unique_replace(text, old, new, label):
+              if not old or text.count(old) != 1:
+                  raise RuntimeError(f'{label}: expected exactly one matching block, got {text.count(old)}')
+              return text.replace(old, new, 1)
+
+          total = 0
+          adapted = 0
+          for part in re.split(r'^diff --git ', patch, flags=re.M)[1:]:
+              path = re.match(r'a/(.*?) b/', part).group(1)
+              target = engine / path
+              new_file = 'new file mode' in part.split('@@', 1)[0]
+              if new_file and target.exists():
+                  raise RuntimeError(f'New patch file already exists: {path}')
+              source = '' if new_file else target.read_text(encoding='utf-8')
+              hunks = re.split(r'^@@ ', part, flags=re.M)[1:]
+              for idx, hunk in enumerate(hunks):
+                  header, _, body = hunk.partition('\n')
+                  lines = body.split('\n')
+                  old = '\n'.join(x[1:] for x in lines if x.startswith((' ', '-')))
+                  new = '\n'.join(x[1:] for x in lines if x.startswith((' ', '+')))
+                  # Preserve current upstream copyright/license header while adding our includes.
+                  if idx == 0 and path == 'src/citra_libretro/citra_libretro.cpp':
+                      old = old[old.index('#include <list>'):]
+                      new = new[new.index('#include <chrono>'):]
+                      adapted += 1
+                  if idx == 0 and path == 'src/video_core/renderer_opengl/gl_shader_manager.cpp':
+                      old = old[old.index('#include <algorithm>'):]
+                      new = new[new.index('#include <algorithm>'):]
+                      adapted += 1
+                  # Upstream replaced its touch handling. Keep our complete tested per-player
+                  # cursor implementation and use the newer layout hit-testing method.
+                  if idx == 0 and path == 'src/citra_libretro/input/mouse_tracker.cpp':
+                      start = '    last_moved = std::chrono::steady_clock::time_point::min();'
+                      end = 'void MouseTracker::Render('
+                      assert source.count(start) == 1 and source.count(end) == 1
+                      a = source.index(start)
+                      b = source.index(end, a)
+                      old = source[a:b]
+                      prefix = '        break;\n    }\n\n'
+                      assert new.startswith(prefix)
+                      new = new[len(prefix):new.index(end)]
+                      new = unique_replace(new, 'IsWithinTouchscreen(layout, newX, newY)', 'layout.IsWithinTouchscreen(newX, newY)', path)
+                      adapted += 1
+                  if new_file:
+                      assert len(hunks) == 1 and old == ''
+                      source = new + '\n'
+                  else:
+                      source = unique_replace(source, old, new, f'{path} {header}')
+                  total += 1
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(source.encode('utf-8'))
+              print(f'{path}: {len(hunks)} hunks')
+          assert total == 56 and adapted == 3, (total, adapted)
+          print('All 56 original hunks applied, with 3 explicit compatibility adaptations.')
+          # Only modify the wrapper's advertised formats, not its runtime logic.
+          old_ext = '3ds|3dsx|cci|cxi|app|elf|axf|z3dsx|zcci|zcxi'
+          new_ext = old_ext + '|bcci|bcxi'
+          for name in ('multisplit.cpp', 'azahar_multisplit_libretro.info'):
+              file = wrapper / name
+              source = file.read_text(encoding='utf-8')
+              source = unique_replace(source, old_ext, new_ext, name)
+              file.write_bytes(source.encode('utf-8'))
+          # The actual format reader must exist in the engine, not merely in INFO.
+          env = (engine / 'src/citra_libretro/environment.cpp').read_text(encoding='utf-8')
+          loader = (engine / 'src/core/loader/loader.cpp').read_text(encoding='utf-8')
+          assert 'bcci' in env and 'bcxi' in env
+          assert '".bcci"' in loader and '".bcxi"' in loader
+          '@ | Set-Content -Encoding utf8 apply_multisplit.py
+          python apply_multisplit.py
+          git -C engine diff --check
+          git -C wrapper diff --check
+      - name: Compile patched Azahar engine (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cc = (Get-Command x86_64-w64-mingw32-clang).Source.Replace('\','/')
+          $cxx = (Get-Command x86_64-w64-mingw32-clang++).Source.Replace('\','/')
+          $rc = (Get-Command x86_64-w64-mingw32-windres).Source.Replace('\','/')
+          cmake -S engine -B build/engine -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$cc" "-DCMAKE_CXX_COMPILER=$cxx" "-DCMAKE_RC_COMPILER=$rc" -DENABLE_LIBRETRO=ON -DENABLE_VULKAN=ON -DENABLE_OPENGL=ON -DENABLE_QT=OFF -DENABLE_SDL2=OFF -DENABLE_LTO=OFF -DENABLE_TESTS=OFF -DCITRA_WARNINGS_AS_ERRORS=OFF -DLIBTYPE=static -DCMAKE_SHARED_LINKER_FLAGS=-static
+          cmake --build build/engine --target citra_libretro --parallel 2
+      - name: Embed patched engine in unchanged MultiSplit wrapper
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cxx = (Get-Command x86_64-w64-mingw32-clang++).Source.Replace('\','/')
+          $rc = (Get-Command x86_64-w64-mingw32-windres).Source.Replace('\','/')
+          $dlls = @(Get-ChildItem build/engine -Recurse -File -Filter azahar_libretro.dll)
+          if ($dlls.Count -ne 1) { throw 'Expected exactly one engine DLL' }
+          $dll = $dlls[0].FullName.Replace('\','/')
+          $headers = (Resolve-Path engine/externals/vulkan-headers/include).Path.Replace('\','/')
+          cmake -S wrapper -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_COMPILER=$cxx" "-DCMAKE_RC_COMPILER=$rc" "-DAZAHAR_ENGINE_DLL=$dll" "-DAZAHAR_VULKAN_HEADERS=$headers"
+          cmake --build build/core --parallel 2
+          New-Item -ItemType Directory -Force output/cores,output/info,output/source | Out-Null
+          Copy-Item build/core/azahar_multisplit_libretro.dll output/cores/
+          Copy-Item wrapper/azahar_multisplit_libretro.info output/info/
+          Copy-Item apply_multisplit.py output/source/
+          Copy-Item wrapper/azahar-2126.2-multisplit.patch output/source/
+          Copy-Item wrapper/BUILD.md,wrapper/LICENSE,wrapper/LICENSE-AZAHAR.txt output/source/
+          # Include exact revised sources, including the newly added export map.
+          git -C engine add -N src/citra_libretro/multisplit-linux.map
+          cmd /c 'git -C engine diff --binary > output\source\azahar-2127.1-multisplit.patch'
+          cmd /c 'git -C wrapper diff --binary > output\source\wrapper-bcci.patch'
+          $core = (Resolve-Path output/cores/azahar_multisplit_libretro.dll).Path
+          $exports = (& llvm-readobj --coff-exports $core | Out-String)
+          $exports | Set-Content output/exports.txt
+          foreach ($symbol in 'retro_init','retro_deinit','retro_get_system_info','retro_load_game','retro_run','retro_unload_game','retro_set_environment','retro_set_video_refresh','retro_set_input_state') {
+              if ($exports -notmatch "(?m)^\s*Name: $symbol\s*$") { throw "Missing Libretro export $symbol" }
+          }
+          @'
+          Experimental build, NOT runtime tested.
+          Original wrapper: 2cb2b4f728c36ca7e8adc5eecc3604abea2c0c8f (v1.0)
+          Upstream engine: b354888d38e94d3d0df487ffa8be5759b1741ff4 (2127.1)
+          Changes: all 56 original engine patch hunks ported; wrapper and INFO advertise bcci and bcxi.
+          Keep the stable DLL and backup all per-player saves before testing.
+          '@ | Set-Content output/BUILD-TEST.txt
+          Get-FileHash output/cores/*.dll,output/info/*.info -Algorithm SHA256 | Format-List | Out-File output/SHA256SUMS.txt
+      - name: Upload experimental DLL and source patches
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: Azahar-Multisplit-2127.1-BCCI-experimental-Windows-x64
+          path: output/
+          if-no-files-found: error
